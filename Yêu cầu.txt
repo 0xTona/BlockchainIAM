@@ -1,0 +1,6 @@
+Đề tài 5. Ứng dụng Blockchain và Smart Contract trong quản lý danh tính và kiểm soát truy cập
+- Nghiên cứu các mô hình quản lý danh tính và kiểm soát truy cập truyền thống.
+- Tìm hiểu khả năng ứng dụng Blockchain và hợp đồng thông minh (Smart Contract) trong quản lý chính sách truy cập.
+- Thiết kế mô hình cấp quyền, thu hồi quyền và ghi nhận lịch sử thay đổi quyền truy cập.
+- Xây dựng hợp đồng thông minh minh họa việc kiểm tra quyền trước khi cho phép thực hiện một thao tác.
+- Phân tích các vấn đề về quyền riêng tư, quản lý khóa, chi phí giao dịch và khả năng mở rộng.
