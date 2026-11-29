@@ -5,9 +5,12 @@ import { shortAddr } from "../lib/contracts.js";
 export default function TreasuryTab({
   state,
   deployed,
+  persona,
+  activeSignerAddress,
   onDisburseEth,
   onDisburseUsdc,
   onToggleWhitelist,
+  onSetAllowance,
   onToggleFreeze,
   busy,
 }) {
@@ -17,6 +20,11 @@ export default function TreasuryTab({
   const [invoiceId, setInvoiceId] = useState("INV-2026-042");
   const [purpose, setPurpose] = useState("Smart Contract Security Audit Retainer");
   const [wlAddr, setWlAddr] = useState(deployed.vendor || "");
+
+  const [allowAsset, setAllowAsset] = useState("ETH");
+  const [allowMaxPeriod, setAllowMaxPeriod] = useState("10");
+  const [allowMaxTx, setAllowMaxTx] = useState("5");
+  const [allowDays, setAllowDays] = useState("7");
 
   const ethAllow = state.ethAllowance || { maxPerPeriod: 0, spentInPeriod: 0, maxSingleTx: 0 };
   const usdcAllow = state.usdcAllowance || { maxPerPeriod: 0, spentInPeriod: 0, maxSingleTx: 0 };
@@ -35,6 +43,7 @@ export default function TreasuryTab({
     const salt = `salt-disb-${Date.now()}`;
     const { hash } = saveReasonCommitment(salt, {
       invoiceId,
+      signer: activeSignerAddress,
       asset,
       amount,
       recipient,
@@ -47,6 +56,11 @@ export default function TreasuryTab({
     }
   };
 
+  const handleAllowanceSubmit = async (e) => {
+    e.preventDefault();
+    await onSetAllowance(allowAsset, allowMaxPeriod, allowMaxTx, allowDays);
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-[#E4E6E1] pb-4">
@@ -55,9 +69,12 @@ export default function TreasuryTab({
             Treasury Disbursements & Guard Controls
           </h1>
           <p className="mt-0.5 text-xs text-[#5A605C]">
-            PeriodicAllowance enforcement · Whitelisted recipients · Atomic Safe v1.5 module execution
+            PeriodicAllowance enforcement · Whitelisted recipients · All calls signed strictly by Active Signer
           </p>
         </div>
+        <span className="rounded border border-[#E4E6E1] bg-white px-2.5 py-1 font-mono text-[11px] text-[#111312]">
+          Signer: {persona.name}
+        </span>
       </div>
 
       {/* Allowance Meters */}
@@ -108,13 +125,20 @@ export default function TreasuryTab({
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         <form
           onSubmit={handleDisburse}
-          className="rounded-lg border border-[#E4E6E1] bg-white p-5 space-y-4 lg:col-span-7"
+          className="rounded-lg border border-[#E4E6E1] bg-white p-5 space-y-4 lg:col-span-7 self-start"
         >
           <div className="flex items-center justify-between border-b border-[#ECEEE9] pb-3">
-            <h3 className="text-xs font-bold uppercase tracking-wider text-[#111312]">
-              Initiate Transfer
-            </h3>
-            <span className="font-mono text-[10px] text-[#12664F]">SPENDER_ROLE</span>
+            <div>
+              <h3 className="text-xs font-bold uppercase tracking-wider text-[#111312]">
+                Initiate Transfer
+              </h3>
+              <p className="mt-0.5 font-mono text-[10px] text-[#6A716C]">
+                Policy: SPENDER_ROLE
+              </p>
+            </div>
+            <span className="rounded bg-[#F6F7F5] border border-[#E4E6E1] px-2 py-0.5 font-mono text-[10px] text-[#111312]">
+              Signer: {persona.name}
+            </span>
           </div>
 
           <div className="grid grid-cols-3 gap-3">
@@ -202,9 +226,14 @@ export default function TreasuryTab({
           {/* Freeze */}
           <div className="rounded-lg border border-[#E4E6E1] bg-white p-5">
             <div className="flex items-center justify-between">
-              <h3 className="text-xs font-bold uppercase tracking-wider text-[#111312]">
-                Emergency Circuit Breaker
-              </h3>
+              <div>
+                <h3 className="text-xs font-bold uppercase tracking-wider text-[#111312]">
+                  Emergency Circuit Breaker
+                </h3>
+                <p className="mt-0.5 font-mono text-[10px] text-[#6A716C]">
+                  Freeze: GUARDIAN or ADMIN · Unfreeze: ADMIN only
+                </p>
+              </div>
               <span
                 className={`font-mono text-[10px] font-semibold uppercase ${
                   state.emergencyFrozen ? "text-[#B91C1C]" : "text-[#12664F]"
@@ -214,8 +243,8 @@ export default function TreasuryTab({
               </span>
             </div>
             <p className="mt-2 text-xs text-[#5A605C]">
-              Guardian Council can halt all Safe module disbursements immediately. Unfreezing
-              requires Safe 3-of-5 Multi-sig.
+              Submits <code className="font-mono">setEmergencyFreeze</code> signed by{" "}
+              <strong>{persona.name}</strong>.
             </p>
             <button
               type="button"
@@ -224,6 +253,7 @@ export default function TreasuryTab({
                 const salt = `salt-freeze-${Date.now()}`;
                 const { hash } = saveReasonCommitment(salt, {
                   action: state.emergencyFrozen ? "UNFREEZE" : "EMERGENCY_FREEZE",
+                  signer: activeSignerAddress,
                   ts: Date.now(),
                 });
                 onToggleFreeze(!state.emergencyFrozen, hash);
@@ -235,16 +265,23 @@ export default function TreasuryTab({
               }`}
             >
               {state.emergencyFrozen
-                ? "Lift Emergency Freeze (Safe 3-of-5)"
-                : "Activate Emergency Freeze (Guardian)"}
+                ? "Lift Emergency Freeze"
+                : "Activate Emergency Freeze"}
             </button>
           </div>
 
           {/* Whitelist */}
           <div className="rounded-lg border border-[#E4E6E1] bg-white p-5">
-            <h3 className="text-xs font-bold uppercase tracking-wider text-[#111312]">
-              Recipient Whitelist
-            </h3>
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-xs font-bold uppercase tracking-wider text-[#111312]">
+                  Recipient Whitelist
+                </h3>
+                <p className="mt-0.5 font-mono text-[10px] text-[#6A716C]">
+                  Policy: TREASURY_MANAGER_ROLE
+                </p>
+              </div>
+            </div>
             <div className="mt-3 flex items-center justify-between rounded border border-[#ECEEE9] bg-[#FAFBFA] px-3 py-2 text-xs">
               <span className="font-mono text-[#111312]">
                 Vendor ({shortAddr(deployed.vendor)})
@@ -283,6 +320,83 @@ export default function TreasuryTab({
               </button>
             </div>
           </div>
+
+          {/* Allowance Policy Config */}
+          <form
+            onSubmit={handleAllowanceSubmit}
+            className="rounded-lg border border-[#E4E6E1] bg-white p-5 space-y-3"
+          >
+            <div>
+              <h3 className="text-xs font-bold uppercase tracking-wider text-[#111312]">
+                Configure Periodic Allowance
+              </h3>
+              <p className="mt-0.5 font-mono text-[10px] text-[#6A716C]">
+                Policy: TREASURY_MANAGER_ROLE
+              </p>
+            </div>
+            <div className="grid grid-cols-4 gap-2">
+              <div>
+                <label className="mb-1 block text-[10px] font-medium text-[#5A605C]">Asset</label>
+                <select
+                  value={allowAsset}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    setAllowAsset(v);
+                    setAllowMaxPeriod(v === "ETH" ? "10" : "50000");
+                    setAllowMaxTx(v === "ETH" ? "5" : "20000");
+                  }}
+                  className="w-full rounded-md border border-[#D8DCD6] bg-white px-2 py-1.5 text-xs text-[#111312] focus:border-[#12664F] focus:outline-none"
+                >
+                  <option value="ETH">ETH</option>
+                  <option value="USDC">USDC</option>
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-[10px] font-medium text-[#5A605C]">
+                  Max/Period
+                </label>
+                <input
+                  type="number"
+                  step="any"
+                  min="0"
+                  value={allowMaxPeriod}
+                  onChange={(e) => setAllowMaxPeriod(e.target.value)}
+                  className="w-full rounded-md border border-[#D8DCD6] bg-white px-2 py-1.5 font-mono text-xs text-[#111312] focus:border-[#12664F] focus:outline-none"
+                  required
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[10px] font-medium text-[#5A605C]">Max/Tx</label>
+                <input
+                  type="number"
+                  step="any"
+                  min="0"
+                  value={allowMaxTx}
+                  onChange={(e) => setAllowMaxTx(e.target.value)}
+                  className="w-full rounded-md border border-[#D8DCD6] bg-white px-2 py-1.5 font-mono text-xs text-[#111312] focus:border-[#12664F] focus:outline-none"
+                  required
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[10px] font-medium text-[#5A605C]">Days</label>
+                <input
+                  type="number"
+                  min="1"
+                  value={allowDays}
+                  onChange={(e) => setAllowDays(e.target.value)}
+                  className="w-full rounded-md border border-[#D8DCD6] bg-white px-2 py-1.5 font-mono text-xs text-[#111312] focus:border-[#12664F] focus:outline-none"
+                  required
+                />
+              </div>
+            </div>
+            <button
+              type="submit"
+              disabled={busy}
+              className="w-full rounded-md border border-[#D8DCD6] bg-[#FAFBFA] px-3 py-1.5 text-xs font-semibold text-[#111312] transition hover:bg-[#F1F3EF] disabled:opacity-40"
+            >
+              Update Allowance Policy
+            </button>
+          </form>
         </div>
       </div>
     </div>

@@ -12,14 +12,17 @@ import {
   AlertCircle,
   Copy,
   Check,
+  UserCheck,
 } from "lucide-react";
 import {
   DEFAULT_RPC_URL,
   PERSONAS,
   ROLES,
+  ROLE_NAME_MAP,
   fetchDeployments,
   createContracts,
-  execSafeTransaction,
+  executeWithPersona,
+  getPersonaAddress,
   formatError,
   shortAddr,
 } from "./lib/contracts.js";
@@ -37,7 +40,8 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState(null);
-  const [copied, setCopied] = useState(false);
+  const [copiedSafe, setCopiedSafe] = useState(false);
+  const [copiedSigner, setCopiedSigner] = useState(false);
 
   const [deployed, setDeployed] = useState({});
   const [chainState, setChainState] = useState({
@@ -63,17 +67,18 @@ export default function App() {
   });
 
   const persona = PERSONAS.find((p) => p.id === personaId) || PERSONAS[0];
+  const activeSignerAddress = getPersonaAddress(persona, deployed);
 
   const showToast = (type, message) => {
     setToast({ type, message });
-    setTimeout(() => setToast(null), 5000);
+    setTimeout(() => setToast(null), 6500);
   };
 
-  const copySafeAddress = () => {
-    if (!deployed.safe) return;
-    navigator.clipboard?.writeText(deployed.safe);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
+  const copyText = (text, setFlag) => {
+    if (!text) return;
+    navigator.clipboard?.writeText(text);
+    setFlag(true);
+    setTimeout(() => setFlag(false), 1500);
   };
 
   const refreshAll = useCallback(async () => {
@@ -119,26 +124,49 @@ export default function App() {
         epochById[r.id.toString()] = Number(pol.currentEpoch);
       }
 
-      const trackedPairs = [
-        { roleId: 0n, roleName: "ADMIN_ROLE", account: dep.safe, label: "Safe 3-of-5 Multi-sig" },
-        { roleId: 1n, roleName: "DAO_EXECUTOR_ROLE", account: dep.dao, label: "LinearVotingDAO" },
-        {
-          roleId: 2n,
-          roleName: "TREASURY_MANAGER_ROLE",
-          account: dep.treasuryManager,
-          label: "Treasury Manager",
-        },
-        { roleId: 3n, roleName: "SPENDER_ROLE", account: dep.spenderAlice, label: "Spender Alice" },
-        {
-          roleId: 4n,
-          roleName: "GUARDIAN_ROLE",
-          account: dep.guardianCouncil,
-          label: "Guardian Council",
-        },
-      ];
+      const knownLabels = {
+        [dep.safe?.toLowerCase()]: "Safe 3-of-5 Multi-sig",
+        [dep.dao?.toLowerCase()]: "LinearVotingDAO",
+        [dep.treasuryManager?.toLowerCase()]: "Treasury Manager",
+        [dep.spenderAlice?.toLowerCase()]: "Spender Alice",
+        [dep.guardianCouncil?.toLowerCase()]: "Guardian Council",
+        [dep.vendor?.toLowerCase()]: "Vendor",
+      };
+      for (const p of PERSONAS) {
+        const addr = getPersonaAddress(p, dep);
+        if (addr && !knownLabels[addr.toLowerCase()]) {
+          knownLabels[addr.toLowerCase()] = p.name;
+        }
+      }
+
+      const pairMap = new Map();
+      const addTracked = (roleIdBig, accountAddr) => {
+        if (!accountAddr) return;
+        const key = `${roleIdBig.toString()}:${accountAddr.toLowerCase()}`;
+        if (!pairMap.has(key)) {
+          pairMap.set(key, {
+            roleId: BigInt(roleIdBig),
+            roleName: ROLE_NAME_MAP[roleIdBig.toString()] || `ROLE_${roleIdBig}`,
+            account: accountAddr,
+            label: knownLabels[accountAddr.toLowerCase()] || "Custom Account",
+          });
+        }
+      };
+
+      addTracked(0n, dep.safe);
+      addTracked(1n, dep.dao);
+      addTracked(2n, dep.treasuryManager);
+      addTracked(3n, dep.spenderAlice);
+      addTracked(4n, dep.guardianCouncil);
+
+      for (const ev of auditData.events) {
+        if ((ev.kind === "GRANT" || ev.kind === "BREAK_GLASS") && ev.subject && ev.roleId != null) {
+          addTracked(BigInt(ev.roleId), ev.subject);
+        }
+      }
 
       const roleMatrix = await Promise.all(
-        trackedPairs.map(async (item) => {
+        [...pairMap.values()].map(async (item) => {
           const [hasRoleRes, ext] = await Promise.all([
             contracts.am.hasRole(item.roleId, item.account),
             contracts.am.getRoleGrantExt(item.roleId, item.account),
@@ -151,6 +179,7 @@ export default function App() {
             grantEpoch: Number(ext.grantEpoch),
             currentEpoch: epochById[item.roleId.toString()] || 0,
             status: Number(ext.status),
+            flags: Number(ext.flags),
           };
         })
       );
@@ -197,132 +226,201 @@ export default function App() {
       const provider = new ethers.JsonRpcProvider(rpcUrl, undefined, { cacheTimeout: -1 });
       const contracts = createContracts(deployed, provider);
       await fn(contracts, provider);
-      showToast("success", `${label} confirmed on-chain.`);
+      showToast("success", `[${persona.name}] ${label} confirmed on-chain.`);
       await refreshAll();
     } catch (err) {
-      showToast("error", `${label} reverted: ${formatError(err)}`);
+      showToast("error", `[${persona.name}] ${label} reverted: ${formatError(err)}`);
     } finally {
       setBusy(false);
     }
   };
 
-  // IAM Actions
-  const handleGrantRole = (roleId, account, delay, validUntil, quota, reasonHash) =>
+  // =========================================================================
+  // ALL ACTIONS STRICTLY SIGNED BY CURRENT `persona` (ACTIVE SIGNER)
+  // =========================================================================
+
+  const handleGrantRole = (roleId, account, delay, ttlDays, quota, reasonHash) =>
     runAction("Grant Role", async (c, provider) => {
-      const data = c.am.interface.encodeFunctionData("grantRoleWithPolicy", [
-        roleId,
-        account,
-        delay,
-        validUntil,
-        quota,
-        reasonHash,
-      ]);
-      await execSafeTransaction(c.safe, deployed.accessManager, data, provider);
+      const latestBlock = await provider.getBlock("latest");
+      const validUntil =
+        Number(ttlDays) > 0 ? Number(latestBlock.timestamp) + Number(ttlDays) * 86400 : 0;
+      await executeWithPersona({
+        persona,
+        deployed,
+        contracts: c,
+        provider,
+        targetAddress: deployed.accessManager,
+        targetContract: c.am,
+        fnName: "grantRoleWithPolicy",
+        args: [roleId, account, delay, validUntil, quota, reasonHash],
+      });
     });
 
-  const handleBreakGlass = (roleId, account, durationSec, quota, reasonHash) =>
+  const handleBreakGlass = (roleId, account, durationSec, reasonHash) =>
     runAction("Break-Glass Grant", async (c, provider) => {
-      const data = c.am.interface.encodeFunctionData("grantBreakGlassRole", [
-        roleId,
-        account,
-        durationSec,
-        quota,
-        reasonHash,
-      ]);
-      await execSafeTransaction(c.safe, deployed.accessManager, data, provider);
+      const latestBlock = await provider.getBlock("latest");
+      const validUntil = Number(latestBlock.timestamp) + Number(durationSec);
+      await executeWithPersona({
+        persona,
+        deployed,
+        contracts: c,
+        provider,
+        targetAddress: deployed.accessManager,
+        targetContract: c.am,
+        fnName: "grantBreakGlassRole",
+        args: [roleId, account, validUntil, reasonHash],
+      });
     });
 
   const handleRevokeRole = (roleId, account, reasonHash) =>
     runAction("Explicit Revoke", async (c, provider) => {
-      const data = c.am.interface.encodeFunctionData("revokeRoleWithReason", [
-        roleId,
-        account,
-        reasonHash,
-      ]);
-      await execSafeTransaction(c.safe, deployed.accessManager, data, provider);
+      await executeWithPersona({
+        persona,
+        deployed,
+        contracts: c,
+        provider,
+        targetAddress: deployed.accessManager,
+        targetContract: c.am,
+        fnName: "revokeRoleWithReason",
+        args: [roleId, account, reasonHash],
+      });
+    });
+
+  const handleRenounceRole = (roleId, account, reasonHash) =>
+    runAction("Self-Renounce Role", async (c, provider) => {
+      await executeWithPersona({
+        persona,
+        deployed,
+        contracts: c,
+        provider,
+        targetAddress: deployed.accessManager,
+        targetContract: c.am,
+        fnName: "renounceRoleWithReason",
+        args: [roleId, account, reasonHash],
+      });
     });
 
   const handleSuspendRole = (roleId, account, reasonHash) =>
     runAction("Suspend Role", async (c, provider) => {
-      const guardian = new ethers.Wallet(
-        PERSONAS.find((p) => p.id === "guardian").pk,
-        provider
-      );
-      const tx = await c.am.connect(guardian).suspendRole(roleId, account, reasonHash);
-      await tx.wait();
+      await executeWithPersona({
+        persona,
+        deployed,
+        contracts: c,
+        provider,
+        targetAddress: deployed.accessManager,
+        targetContract: c.am,
+        fnName: "suspendRole",
+        args: [roleId, account, reasonHash],
+      });
     });
 
   const handleUnsuspendRole = (roleId, account, reasonHash) =>
     runAction("Unsuspend Role", async (c, provider) => {
-      const data = c.am.interface.encodeFunctionData("unsuspendRole", [
-        roleId,
-        account,
-        reasonHash,
-      ]);
-      await execSafeTransaction(c.safe, deployed.accessManager, data, provider);
+      await executeWithPersona({
+        persona,
+        deployed,
+        contracts: c,
+        provider,
+        targetAddress: deployed.accessManager,
+        targetContract: c.am,
+        fnName: "unsuspendRole",
+        args: [roleId, account, reasonHash],
+      });
     });
 
   const handleBumpEpoch = (roleId, reasonHash) =>
     runAction("O(1) Mass Epoch Bump", async (c, provider) => {
-      const guardian = new ethers.Wallet(
-        PERSONAS.find((p) => p.id === "guardian").pk,
-        provider
-      );
-      const tx = await c.am.connect(guardian).bumpRoleEpoch(roleId, reasonHash);
-      await tx.wait();
+      await executeWithPersona({
+        persona,
+        deployed,
+        contracts: c,
+        provider,
+        targetAddress: deployed.accessManager,
+        targetContract: c.am,
+        fnName: "bumpRoleEpoch",
+        args: [roleId, reasonHash],
+      });
     });
 
-  // Treasury Actions
+  // Treasury & Guard Actions — strictly signed by `persona`
   const handleDisburseEth = (recipient, amountEth, reasonHash) =>
     runAction(`Disburse ${amountEth} ETH`, async (c, provider) => {
-      const spender = new ethers.Wallet(
-        PERSONAS.find((p) => p.id === "spender").pk,
-        provider
-      );
-      const tx = await c.mod
-        .connect(spender)
-        .disburseETH(recipient, ethers.parseEther(amountEth), reasonHash);
-      await tx.wait();
+      await executeWithPersona({
+        persona,
+        deployed,
+        contracts: c,
+        provider,
+        targetAddress: deployed.treasuryModule,
+        targetContract: c.mod,
+        fnName: "disburseETH",
+        args: [recipient, ethers.parseEther(amountEth), reasonHash],
+      });
     });
 
   const handleDisburseUsdc = (recipient, amountUsdc, reasonHash) =>
     runAction(`Disburse ${amountUsdc} USDC`, async (c, provider) => {
-      const spender = new ethers.Wallet(
-        PERSONAS.find((p) => p.id === "spender").pk,
-        provider
-      );
-      const tx = await c.mod
-        .connect(spender)
-        .disburseERC20(deployed.usdc, recipient, ethers.parseUnits(amountUsdc, 6), reasonHash);
-      await tx.wait();
+      await executeWithPersona({
+        persona,
+        deployed,
+        contracts: c,
+        provider,
+        targetAddress: deployed.treasuryModule,
+        targetContract: c.mod,
+        fnName: "disburseERC20",
+        args: [deployed.usdc, recipient, ethers.parseUnits(amountUsdc, 6), reasonHash],
+      });
     });
 
   const handleToggleWhitelist = (addr, allowed) =>
     runAction(allowed ? "Whitelist Recipient" : "Remove Recipient", async (c, provider) => {
-      const mgr = new ethers.Wallet(
-        PERSONAS.find((p) => p.id === "manager").pk,
-        provider
-      );
-      const tx = await c.mod.connect(mgr).setWhitelistedRecipient(addr, allowed);
-      await tx.wait();
+      await executeWithPersona({
+        persona,
+        deployed,
+        contracts: c,
+        provider,
+        targetAddress: deployed.treasuryModule,
+        targetContract: c.mod,
+        fnName: "setWhitelistedRecipient",
+        args: [addr, allowed],
+      });
+    });
+
+  const handleSetAllowance = (assetType, maxPerPeriodStr, maxSingleTxStr, periodDaysStr) =>
+    runAction(`Update ${assetType} Allowance`, async (c, provider) => {
+      const isEth = assetType === "ETH";
+      const tokenAddr = isEth ? ethers.ZeroAddress : deployed.usdc;
+      const maxPerPeriod = isEth
+        ? ethers.parseEther(maxPerPeriodStr)
+        : ethers.parseUnits(maxPerPeriodStr, 6);
+      const maxSingleTx = isEth
+        ? ethers.parseEther(maxSingleTxStr)
+        : ethers.parseUnits(maxSingleTxStr, 6);
+      const periodSeconds = Math.floor(Number(periodDaysStr) * 86400);
+
+      await executeWithPersona({
+        persona,
+        deployed,
+        contracts: c,
+        provider,
+        targetAddress: deployed.treasuryModule,
+        targetContract: c.mod,
+        fnName: "setAllowance",
+        args: [tokenAddr, maxPerPeriod, maxSingleTx, periodSeconds],
+      });
     });
 
   const handleToggleFreeze = (freeze, reasonHash) =>
-    runAction(freeze ? "Emergency Freeze" : "Unfreeze Vault", async (c, provider) => {
-      if (freeze) {
-        const guardian = new ethers.Wallet(
-          PERSONAS.find((p) => p.id === "guardian").pk,
-          provider
-        );
-        const tx = await c.guard.connect(guardian).setEmergencyFreeze(true, reasonHash);
-        await tx.wait();
-      } else {
-        const data = c.guard.interface.encodeFunctionData("setEmergencyFreeze", [
-          false,
-          reasonHash,
-        ]);
-        await execSafeTransaction(c.safe, deployed.safetyGuard, data, provider);
-      }
+    runAction(freeze ? "Emergency Freeze" : "Lift Emergency Freeze", async (c, provider) => {
+      await executeWithPersona({
+        persona,
+        deployed,
+        contracts: c,
+        provider,
+        targetAddress: deployed.safetyGuard,
+        targetContract: c.guard,
+        fnName: "setEmergencyFreeze",
+        args: [freeze, reasonHash],
+      });
     });
 
   const handleFastForward = () =>
@@ -351,7 +449,7 @@ export default function App() {
   return (
     <div className="min-h-screen bg-[#F6F7F5] text-[#111312] flex flex-col lg:flex-row">
       {/* Left Institutional Rail */}
-      <aside className="w-full border-b border-[#E4E6E1] bg-white lg:w-60 lg:shrink-0 lg:border-b-0 lg:border-r flex flex-col justify-between">
+      <aside className="w-full border-b border-[#E4E6E1] bg-white lg:w-64 lg:shrink-0 lg:border-b-0 lg:border-r flex flex-col justify-between">
         <div>
           {/* Brand Mark */}
           <div className="flex items-center gap-3 border-b border-[#E4E6E1] px-5 py-4">
@@ -375,11 +473,11 @@ export default function App() {
                 Vault Account
               </div>
               <button
-                onClick={copySafeAddress}
+                onClick={() => copyText(deployed.safe, setCopiedSafe)}
                 className="mt-1 flex w-full items-center justify-between rounded border border-[#E4E6E1] bg-white px-2.5 py-1.5 font-mono text-[11px] text-[#111312] transition hover:border-[#12664F]"
               >
                 <span>{shortAddr(deployed.safe)}</span>
-                {copied ? (
+                {copiedSafe ? (
                   <Check className="h-3 w-3 text-[#12664F]" />
                 ) : (
                   <Copy className="h-3 w-3 text-[#6A716C]" />
@@ -420,11 +518,16 @@ export default function App() {
           </nav>
         </div>
 
-        {/* Signer Persona Footer */}
+        {/* Active Signer Footer */}
         <div className="border-t border-[#E4E6E1] p-4 bg-[#FAFBFA]">
-          <label className="mb-1.5 block text-[10px] font-semibold uppercase tracking-widest text-[#6A716C]">
-            Active Signer
-          </label>
+          <div className="mb-1.5 flex items-center justify-between">
+            <label className="text-[10px] font-semibold uppercase tracking-widest text-[#6A716C]">
+              Active Signer (msg.sender)
+            </label>
+            <span className="rounded bg-[#ECFDF5] px-1.5 py-0.5 font-mono text-[9px] font-semibold text-[#12664F] border border-[#A7F3D0]">
+              STRICT
+            </span>
+          </div>
           <select
             value={personaId}
             onChange={(e) => setPersonaId(e.target.value)}
@@ -439,6 +542,21 @@ export default function App() {
           <div className="mt-1.5 font-mono text-[10px] text-[#12664F] font-medium">
             {persona.roleBadge}
           </div>
+          {activeSignerAddress && (
+            <button
+              type="button"
+              onClick={() => copyText(activeSignerAddress, setCopiedSigner)}
+              className="mt-1.5 flex w-full items-center justify-between rounded border border-[#E4E6E1] bg-white px-2 py-1 font-mono text-[10px] text-[#4A504C] hover:border-[#12664F]"
+              title={activeSignerAddress}
+            >
+              <span>{shortAddr(activeSignerAddress)}</span>
+              {copiedSigner ? (
+                <Check className="h-3 w-3 text-[#12664F]" />
+              ) : (
+                <Copy className="h-3 w-3 text-[#8C938E]" />
+              )}
+            </button>
+          )}
         </div>
       </aside>
 
@@ -446,7 +564,7 @@ export default function App() {
       <div className="flex-1 flex flex-col min-w-0">
         {/* Top Utility Bar */}
         <header className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E4E6E1] bg-white px-6 py-3">
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
             <div className="flex items-center gap-2 rounded-full border border-[#E4E6E1] bg-[#FAFBFA] px-3 py-1 text-xs font-medium">
               <span
                 className={`h-2 w-2 rounded-full ${
@@ -457,6 +575,16 @@ export default function App() {
                 {connected ? `ANVIL · BLOCK #${chainState.blockNumber}` : "NODE OFFLINE"}
               </span>
             </div>
+
+            <div className="flex items-center gap-1.5 rounded-full border border-[#D8DCD6] bg-white px-3 py-1 text-[11px]">
+              <UserCheck className="h-3.5 w-3.5 text-[#12664F]" />
+              <span className="text-[#5A605C]">Tx Signer:</span>
+              <span className="font-semibold text-[#111312]">{persona.name}</span>
+              {activeSignerAddress && (
+                <span className="font-mono text-[#6A716C]">({shortAddr(activeSignerAddress)})</span>
+              )}
+            </div>
+
             {chainState.emergencyFrozen && (
               <span className="rounded-full bg-[#FEF2F2] px-2.5 py-1 font-mono text-[11px] font-semibold text-[#B91C1C] border border-[#FECACA]">
                 VAULT FROZEN
@@ -516,6 +644,7 @@ export default function App() {
               </p>
               <pre className="mt-3 overflow-x-auto rounded border border-[#E4E6E1] bg-[#F6F7F5] p-3 font-mono text-[11px] text-[#111312]">
 {`anvil --silent
+cd Demo
 forge script script/DeployDAOTreasuryIAM.s.sol:DeployDAOTreasuryIAM --rpc-url http://127.0.0.1:8545 --broadcast --slow`}
               </pre>
               <button
@@ -535,8 +664,10 @@ forge script script/DeployDAOTreasuryIAM.s.sol:DeployDAOTreasuryIAM --rpc-url ht
                   state={chainState}
                   deployed={deployed}
                   persona={persona}
+                  activeSignerAddress={activeSignerAddress}
                   onGrantRole={handleGrantRole}
                   onRevokeRole={handleRevokeRole}
+                  onRenounceRole={handleRenounceRole}
                   onSuspendRole={handleSuspendRole}
                   onUnsuspendRole={handleUnsuspendRole}
                   onBumpEpoch={handleBumpEpoch}
@@ -548,9 +679,12 @@ forge script script/DeployDAOTreasuryIAM.s.sol:DeployDAOTreasuryIAM --rpc-url ht
                 <TreasuryTab
                   state={chainState}
                   deployed={deployed}
+                  persona={persona}
+                  activeSignerAddress={activeSignerAddress}
                   onDisburseEth={handleDisburseEth}
                   onDisburseUsdc={handleDisburseUsdc}
                   onToggleWhitelist={handleToggleWhitelist}
+                  onSetAllowance={handleSetAllowance}
                   onToggleFreeze={handleToggleFreeze}
                   busy={busy}
                 />
