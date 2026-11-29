@@ -15,6 +15,9 @@ Implementation of [Plan_ThietKe_MoHinh_CapQuyen_ThuHoiQuyen_LichSuTruyCap.md](./
 4. **Layer 4 — Vault & Independent Dual Guard (`Safe v1.5` + `src/treasury/TreasurySafetyGuard.sol`):**
    - Real `@safe-global/safe-smart-account` v1.5 (`SafeL2` 3-of-5 Multi-sig + `SafeProxyFactory`).
    - `TreasurySafetyGuard.sol`: Implements both `ITransactionGuard` (`0xe6d7a83a`) and `IModuleGuard` (`0x58401ed8`), enforcing: no module `DELEGATECALL`, no module self-mutation (`to == safeVault`), emergency freeze & hard tx cap, and atomic post-execution ETH + ERC-20 reserve floors.
+5. **Institutional Web UI (`frontend/`):**
+   - React + Vite + Ethers v6 interface connected to local Anvil (`http://127.0.0.1:8545`), reading `deployments.json` and compiled Foundry ABIs from `out/`.
+   - Modules: Vault Overview (Reserve Floors & Guard Invariants), IAM & Revocation (`RoleGrantExt`, Safe 3-of-5 signing, Break-Glass, $O(1)$ Epoch Bump), Treasury Disbursements (Periodic Allowances, Whitelist, Emergency Freeze), and Audit & Time-Travel (Point-in-Time permission reconstruction + salted `reasonHash` verifier).
 
 ## Commands
 
@@ -33,3 +36,22 @@ anvil --silent &
 forge script script/DeployDAOTreasuryIAM.s.sol:DeployDAOTreasuryIAM --rpc-url http://127.0.0.1:8545 --broadcast --slow
 node verifier/audit_verifier.mjs
 ```
+
+## Web UI (`frontend/`)
+
+1. Start a local Anvil node in Terminal 1:
+
+```powershell
+anvil --silent
+```
+
+2. Deploy contracts (writes `deployments.json` and builds `out/` ABIs) and start the Vite dev server in Terminal 2:
+
+```powershell
+forge script script/DeployDAOTreasuryIAM.s.sol:DeployDAOTreasuryIAM --rpc-url http://127.0.0.1:8545 --broadcast --slow
+cd frontend
+npm install
+npm run dev
+```
+
+3. Open `http://localhost:5173` in your browser (production bundle: `npm run build` / `npm run preview`).
