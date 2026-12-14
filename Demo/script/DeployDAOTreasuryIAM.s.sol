@@ -73,6 +73,7 @@ contract DeployDAOTreasuryIAM is Script {
         govToken.mint(vm.addr(PK_0), 80_000e18);
         govToken.mint(vm.addr(PK_1), 60_000e18);
         govToken.mint(vm.addr(PK_2), 40_000e18);
+        govToken.delegate(vm.addr(PK_0));
 
         // 5. Wire Safe & IAM via real 3-of-5 Multi-sig signatures
         _execSafe(safe, address(safe), abi.encodeCall(safe.enableModule, (address(mod))));
@@ -168,6 +169,15 @@ contract DeployDAOTreasuryIAM is Script {
         );
         _execSafe(safe, address(guard), abi.encodeCall(guard.setMinTokenReserve, (address(usdc), 50_000e6)));
 
+        vm.stopBroadcast();
+
+        // Delegate voting power for accounts 1 and 2 so getVotes() is active immediately
+        vm.startBroadcast(PK_1);
+        govToken.delegate(vm.addr(PK_1));
+        vm.stopBroadcast();
+
+        vm.startBroadcast(PK_2);
+        govToken.delegate(vm.addr(PK_2));
         vm.stopBroadcast();
 
         // TreasuryManager configures initial allowances & vendor whitelist

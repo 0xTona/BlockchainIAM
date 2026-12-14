@@ -13,6 +13,7 @@ import {
   Copy,
   Check,
   UserCheck,
+  Vote,
 } from "lucide-react";
 import {
   DEFAULT_RPC_URL,
@@ -25,16 +26,22 @@ import {
   getPersonaAddress,
   formatError,
   shortAddr,
+  loadCustomVoters,
+  saveCustomVoters,
+  registerNewVoter,
 } from "./lib/contracts.js";
 import { indexAuditEvents } from "./lib/auditIndexer.js";
 import OverviewTab from "./components/OverviewTab.jsx";
 import IamConsoleTab from "./components/IamConsoleTab.jsx";
 import TreasuryTab from "./components/TreasuryTab.jsx";
 import AuditTrailTab from "./components/AuditTrailTab.jsx";
+import GovernanceTab from "./components/GovernanceTab.jsx";
+import { saveReasonCommitment, lookupReason } from "./lib/reasonStore.js";
 
 export default function App() {
   const [activeTab, setActiveTab] = useState("overview");
   const [rpcUrl] = useState(DEFAULT_RPC_URL);
+  const [customVoters, setCustomVoters] = useState(() => loadCustomVoters());
   const [personaId, setPersonaId] = useState("safe_admin");
   const [connected, setConnected] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -58,6 +65,8 @@ export default function App() {
     ethAllowance: { maxPerPeriod: 0, spentInPeriod: 0, maxSingleTx: 0 },
     usdcAllowance: { maxPerPeriod: 0, spentInPeriod: 0, maxSingleTx: 0 },
     vendorWhitelisted: false,
+    voters: [],
+    totalDaogSupply: 0,
   });
   const [audit, setAudit] = useState({
     latestBlock: 0,
@@ -66,7 +75,8 @@ export default function App() {
     alerts: [],
   });
 
-  const persona = PERSONAS.find((p) => p.id === personaId) || PERSONAS[0];
+  const allPersonas = [...PERSONAS, ...customVoters];
+  const persona = allPersonas.find((p) => p.id === personaId) || allPersonas[0];
   const activeSignerAddress = getPersonaAddress(persona, deployed);
 
   const showToast = (type, message) => {
@@ -184,6 +194,71 @@ export default function App() {
         })
       );
 
+      // Discover all on-chain DAOG token holders (voters)
+      const [transferLogs, totalSupplyRaw] = await Promise.all([
+        contracts.govToken.queryFilter(contracts.govToken.filters.Transfer(), 0, "latest"),
+        contracts.govToken.totalSupply(),
+      ]);
+      const holderSet = new Set();
+      for (const log of transferLogs) {
+        const to = log.args?.[1];
+        if (to && to !== ethers.ZeroAddress) holderSet.add(ethers.getAddress(to));
+      }
+      const votersRaw = await Promise.all(
+        [...holderSet].map(async (addr) => {
+          const [bal, votes] = await Promise.all([
+            contracts.govToken.balanceOf(addr),
+            contracts.govToken.getVotes(addr),
+          ]);
+          return {
+            address: addr,
+            balance: Number(ethers.formatUnits(bal, 18)),
+            votingPower: Number(ethers.formatUnits(votes, 18)),
+          };
+        })
+      );
+      const voters = votersRaw
+        .filter((v) => v.balance > 0)
+        .sort((a, b) => b.balance - a.balance);
+
+      // Load LinearVotingDAO governance state & proposals
+      const [
+        votingDelayBlocks,
+        votingPeriodBlocks,
+        quorumVotesRaw,
+        proposalThresholdRaw,
+        proposalCountRaw,
+      ] = await Promise.all([
+        contracts.dao.votingDelayBlocks(),
+        contracts.dao.votingPeriodBlocks(),
+        contracts.dao.quorumVotes(),
+        contracts.dao.proposalThreshold(),
+        contracts.dao.proposalCount(),
+      ]);
+      const pCount = Number(proposalCountRaw);
+      const proposals = [];
+      for (let pid = pCount; pid >= 1; pid--) {
+        const [prop, st, voted] = await Promise.all([
+          contracts.dao.getProposal(pid),
+          contracts.dao.state(pid),
+          activeSignerAddress ? contracts.dao.hasVoted(pid, activeSignerAddress) : false,
+        ]);
+        proposals.push({
+          id: pid,
+          proposer: prop.proposer,
+          target: prop.target,
+          snapshotBlock: Number(prop.snapshotBlock),
+          endBlock: Number(prop.endBlock),
+          forVotes: Number(ethers.formatUnits(prop.forVotes, 18)),
+          againstVotes: Number(ethers.formatUnits(prop.againstVotes, 18)),
+          abstainVotes: Number(ethers.formatUnits(prop.abstainVotes, 18)),
+          stateIndex: Number(st),
+          currentSignerHasVoted: Boolean(voted),
+          description:
+            lookupReason(prop.descriptionHash)?.plaintext || `Target ${shortAddr(prop.target)}`,
+        });
+      }
+
       setChainState({
         blockNumber,
         safeEthBalance: ethers.formatEther(ethBalWei),
@@ -206,6 +281,15 @@ export default function App() {
           maxSingleTx: Number(ethers.formatUnits(usdcAllowRaw.maxSingleTx, 6)),
         },
         vendorWhitelisted: Boolean(vendorWl),
+        voters,
+        totalDaogSupply: Number(ethers.formatUnits(totalSupplyRaw, 18)),
+        governance: {
+          votingDelayBlocks: Number(votingDelayBlocks),
+          votingPeriodBlocks: Number(votingPeriodBlocks),
+          quorumVotes: Number(ethers.formatUnits(quorumVotesRaw, 18)),
+          proposalThreshold: Number(ethers.formatUnits(proposalThresholdRaw, 18)),
+          proposals,
+        },
       });
       setAudit(auditData);
       setConnected(true);
@@ -214,7 +298,7 @@ export default function App() {
     } finally {
       setLoading(false);
     }
-  }, [rpcUrl]);
+  }, [rpcUrl, activeSignerAddress]);
 
   useEffect(() => {
     refreshAll();
@@ -230,6 +314,38 @@ export default function App() {
       await refreshAll();
     } catch (err) {
       showToast("error", `[${persona.name}] ${label} reverted: ${formatError(err)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleJoinVoter = async ({ name, amountDaog }) => {
+    const amount = Number(amountDaog);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      showToast("error", "DAOG amount must be greater than 0.");
+      return;
+    }
+    setBusy(true);
+    try {
+      const newVoter = await registerNewVoter({
+        deployed,
+        rpcUrl,
+        name,
+        amountDaog: amount,
+      });
+      setCustomVoters((prev) => {
+        const next = [...prev, newVoter];
+        saveCustomVoters(next);
+        return next;
+      });
+      setPersonaId(newVoter.id);
+      showToast(
+        "success",
+        `New voter ${newVoter.name} (${shortAddr(newVoter.staticAddress)}) joined with ${amount.toLocaleString()} DAOG & delegated voting power.`
+      );
+      await refreshAll();
+    } catch (err) {
+      showToast("error", `Join as voter failed: ${formatError(err)}`);
     } finally {
       setBusy(false);
     }
@@ -429,11 +545,96 @@ export default function App() {
       await provider.send("anvil_mine", ["0x1"]);
     });
 
+  const handleMineBlocks = (count) =>
+    runAction(`Mine +${count} Blocks`, async (_c, provider) => {
+      await provider.send("anvil_mine", [`0x${Number(count).toString(16)}`]);
+    });
+
+  const handleCreateProposal = ({ actionType, roleId, account, validDays, maxUses, description }) =>
+    runAction("Create DAO Proposal", async (contracts, provider) => {
+      const { hash: descHash } = saveReasonCommitment(
+        `dao-prop-${Date.now()}`,
+        description
+      );
+      let calldata;
+      if (actionType === "grant") {
+        const latestBlock = await provider.getBlock("latest");
+        const validUntil = validDays > 0 ? Number(latestBlock.timestamp) + validDays * 86400 : 0;
+        calldata = contracts.am.interface.encodeFunctionData("grantRoleWithPolicy", [
+          roleId,
+          account,
+          0,
+          validUntil,
+          maxUses,
+          descHash,
+        ]);
+      } else {
+        calldata = contracts.am.interface.encodeFunctionData("revokeRoleWithReason", [
+          roleId,
+          account,
+          descHash,
+        ]);
+      }
+      await executeWithPersona({
+        persona,
+        deployed,
+        contracts,
+        provider,
+        targetAddress: deployed.dao,
+        targetContract: contracts.dao,
+        fnName: "propose",
+        args: [deployed.accessManager, calldata, descHash],
+      });
+    });
+
+  const handleCastVote = (proposalId, support) =>
+    runAction(`Cast Vote on Proposal #${proposalId}`, async (contracts, provider) => {
+      await executeWithPersona({
+        persona,
+        deployed,
+        contracts,
+        provider,
+        targetAddress: deployed.dao,
+        targetContract: contracts.dao,
+        fnName: "castVote",
+        args: [proposalId, support],
+      });
+    });
+
+  const handleQueueProposal = (proposalId) =>
+    runAction(`Queue Proposal #${proposalId}`, async (contracts, provider) => {
+      await executeWithPersona({
+        persona,
+        deployed,
+        contracts,
+        provider,
+        targetAddress: deployed.dao,
+        targetContract: contracts.dao,
+        fnName: "queueProposal",
+        args: [proposalId],
+      });
+    });
+
+  const handleExecuteProposal = (proposalId) =>
+    runAction(`Execute Proposal #${proposalId}`, async (contracts, provider) => {
+      await executeWithPersona({
+        persona,
+        deployed,
+        contracts,
+        provider,
+        targetAddress: deployed.dao,
+        targetContract: contracts.dao,
+        fnName: "executeProposal",
+        args: [proposalId],
+      });
+    });
+
   const navGroups = [
     {
       section: "Treasury",
       items: [
         { id: "overview", label: "Vault Overview", icon: Landmark },
+        { id: "governance", label: "Governance & Voting", icon: Vote },
         { id: "treasury", label: "Disbursements", icon: ArrowUpRight },
       ],
     },
@@ -533,7 +734,7 @@ export default function App() {
             onChange={(e) => setPersonaId(e.target.value)}
             className="w-full rounded-md border border-[#D8DCD6] bg-white px-2.5 py-1.5 text-xs font-medium text-[#111312] focus:border-[#12664F] focus:outline-none"
           >
-            {PERSONAS.map((p) => (
+            {allPersonas.map((p) => (
               <option key={p.id} value={p.id}>
                 {p.name}
               </option>
@@ -657,7 +858,30 @@ forge script script/DeployDAOTreasuryIAM.s.sol:DeployDAOTreasuryIAM --rpc-url ht
           ) : (
             <>
               {activeTab === "overview" && (
-                <OverviewTab state={chainState} deployed={deployed} audit={audit} />
+                <OverviewTab
+                  state={chainState}
+                  deployed={deployed}
+                  audit={audit}
+                  personas={allPersonas}
+                  activePersonaId={personaId}
+                  onSelectPersona={setPersonaId}
+                  onJoinVoter={handleJoinVoter}
+                  busy={busy}
+                />
+              )}
+              {activeTab === "governance" && (
+                <GovernanceTab
+                  state={chainState}
+                  deployed={deployed}
+                  persona={persona}
+                  activeSignerAddress={activeSignerAddress}
+                  onCreateProposal={handleCreateProposal}
+                  onCastVote={handleCastVote}
+                  onQueueProposal={handleQueueProposal}
+                  onExecuteProposal={handleExecuteProposal}
+                  onMineBlocks={handleMineBlocks}
+                  busy={busy}
+                />
               )}
               {activeTab === "iam" && (
                 <IamConsoleTab

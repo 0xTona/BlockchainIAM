@@ -1,7 +1,40 @@
-import React from "react";
+import React, { useState } from "react";
+import { UserPlus, Users } from "lucide-react";
 import { shortAddr } from "../lib/contracts.js";
 
-export default function OverviewTab({ state, audit }) {
+export default function OverviewTab({
+  state,
+  audit,
+  personas = [],
+  activePersonaId,
+  onSelectPersona,
+  onJoinVoter,
+  busy = false,
+}) {
+  const [showJoinForm, setShowJoinForm] = useState(false);
+  const [voterName, setVoterName] = useState("");
+  const [voterAmount, setVoterAmount] = useState("25000");
+
+  const voters = state.voters || [];
+  const totalDaog = Number(state.totalDaogSupply || 0);
+
+  const findPersonaByAddress = (addr) => {
+    if (!addr) return null;
+    const lower = addr.toLowerCase();
+    // Prefer voter personas over Safe Admin if they share an EOA
+    return (
+      personas.find((p) => !p.isSafeMultisig && p.staticAddress?.toLowerCase() === lower) || null
+    );
+  };
+
+  const submitJoinVoter = async (e) => {
+    e.preventDefault();
+    if (!onJoinVoter) return;
+    await onJoinVoter({ name: voterName, amountDaog: voterAmount });
+    setVoterName("");
+    setVoterAmount("25000");
+    setShowJoinForm(false);
+  };
   const ethBal = Number(state.safeEthBalance || 0);
   const ethFloor = Number(state.minEthReserve || 0);
   const ethSpendable = Math.max(0, ethBal - ethFloor);
@@ -155,6 +188,134 @@ export default function OverviewTab({ state, audit }) {
             ))}
           </div>
         </div>
+      </div>
+
+      {/* DAO Governance Voters */}
+      <div className="rounded-lg border border-[#E4E6E1] bg-white overflow-hidden">
+        <div className="border-b border-[#E4E6E1] bg-[#FAFBFA] px-5 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <Users className="h-4 w-4 text-[#12664F]" />
+            <h2 className="text-xs font-bold uppercase tracking-wider text-[#111312]">
+              DAO Governance Voters ({voters.length})
+            </h2>
+            <span className="font-mono text-[11px] text-[#5A605C]">
+              Total Supply: {totalDaog.toLocaleString()} DAOG
+            </span>
+          </div>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => setShowJoinForm((v) => !v)}
+            className="inline-flex items-center gap-1.5 rounded-md bg-[#111312] px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-[#2A2E2C] disabled:opacity-40"
+          >
+            <UserPlus className="h-3.5 w-3.5" />
+            {showJoinForm ? "Cancel" : "Join as New Voter"}
+          </button>
+        </div>
+
+        {showJoinForm && (
+          <form
+            onSubmit={submitJoinVoter}
+            className="border-b border-[#E4E6E1] bg-[#F6F8F6] px-5 py-4 flex flex-wrap items-end gap-3"
+          >
+            <div className="flex-1 min-w-[180px]">
+              <label className="block text-[10px] font-semibold uppercase tracking-wider text-[#5A605C] mb-1">
+                Voter Name (optional)
+              </label>
+              <input
+                type="text"
+                value={voterName}
+                onChange={(e) => setVoterName(e.target.value)}
+                placeholder={`DAO Voter #${voters.length}`}
+                className="w-full rounded-md border border-[#D8DCD6] bg-white px-2.5 py-1.5 text-xs text-[#111312] focus:border-[#12664F] focus:outline-none"
+              />
+            </div>
+            <div className="w-40">
+              <label className="block text-[10px] font-semibold uppercase tracking-wider text-[#5A605C] mb-1">
+                DAOG Amount
+              </label>
+              <input
+                type="number"
+                min="1"
+                step="any"
+                required
+                value={voterAmount}
+                onChange={(e) => setVoterAmount(e.target.value)}
+                className="w-full rounded-md border border-[#D8DCD6] bg-white px-2.5 py-1.5 font-mono text-xs text-[#111312] focus:border-[#12664F] focus:outline-none"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={busy}
+              className="rounded-md bg-[#12664F] px-4 py-1.5 text-xs font-semibold text-white transition hover:bg-[#0E523F] disabled:opacity-40"
+            >
+              {busy ? "Joining..." : "Create Wallet & Mint DAOG"}
+            </button>
+          </form>
+        )}
+
+        {voters.length === 0 ? (
+          <div className="p-6 text-center text-xs text-[#6A716C]">No DAOG holders found on-chain.</div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-[#ECEEE9] bg-[#FAFBFA] text-[10px] uppercase tracking-wider text-[#6A716C]">
+                <tr>
+                  <th className="px-5 py-2.5">Voter</th>
+                  <th className="px-5 py-2.5">Address</th>
+                  <th className="px-5 py-2.5 text-right">DAOG Balance</th>
+                  <th className="px-5 py-2.5 text-right">Voting Power</th>
+                  <th className="px-5 py-2.5 text-right">Share</th>
+                  <th className="px-5 py-2.5 text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#ECEEE9]">
+                {voters.map((v, idx) => {
+                  const matched = findPersonaByAddress(v.address);
+                  const isActive = matched && matched.id === activePersonaId;
+                  const sharePct = totalDaog > 0 ? (v.balance / totalDaog) * 100 : 0;
+                  return (
+                    <tr key={v.address} className="hover:bg-[#FAFBFA]">
+                      <td className="px-5 py-2.5 font-semibold text-[#111312]">
+                        {matched ? matched.name : `Voter #${idx}`}
+                      </td>
+                      <td className="px-5 py-2.5 font-mono text-[11px] text-[#5A605C]" title={v.address}>
+                        {shortAddr(v.address)}
+                      </td>
+                      <td className="px-5 py-2.5 text-right font-mono font-semibold text-[#111312]">
+                        {v.balance.toLocaleString()} DAOG
+                      </td>
+                      <td className="px-5 py-2.5 text-right font-mono text-[#12664F]">
+                        {v.votingPower.toLocaleString()}
+                      </td>
+                      <td className="px-5 py-2.5 text-right font-mono text-[#5A605C]">
+                        {sharePct.toFixed(1)}%
+                      </td>
+                      <td className="px-5 py-2.5 text-right">
+                        {matched && onSelectPersona ? (
+                          <button
+                            type="button"
+                            disabled={isActive}
+                            onClick={() => onSelectPersona(matched.id)}
+                            className={`rounded px-2 py-1 text-[11px] font-medium ${
+                              isActive
+                                ? "bg-[#ECFDF5] text-[#12664F] border border-[#A7F3D0]"
+                                : "border border-[#D8DCD6] bg-white text-[#111312] hover:bg-[#F1F3EF]"
+                            }`}
+                          >
+                            {isActive ? "Active Signer" : "Use Signer"}
+                          </button>
+                        ) : (
+                          <span className="text-[11px] text-[#8C938E]">External</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
     </div>
   );
